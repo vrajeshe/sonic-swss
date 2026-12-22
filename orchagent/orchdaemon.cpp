@@ -7,6 +7,7 @@
 #include "orchdaemon.h"
 #include "logger.h"
 #include <sairedis.h>
+#include "namelabelmapper.h"
 #include "warm_restart.h"
 #include <iostream>
 #include "orch_zmq_config.h"
@@ -23,7 +24,6 @@ using namespace swss;
 
 /* select() function timeout retry time */
 #define SELECT_TIMEOUT 1000
-#define PFC_WD_POLL_MSECS 100
 
 #define APP_FABRIC_MONITOR_PORT_TABLE_NAME      "FABRIC_PORT_TABLE"
 #define APP_FABRIC_MONITOR_DATA_TABLE_NAME      "FABRIC_MONITOR_TABLE"
@@ -78,6 +78,7 @@ ShlOrch *gShlOrch;
 EvpnMhOrch *gEvpnMhOrch;
 L2NhgOrch *gL2NhgOrch;
 
+NameLabelMapper *gLabelMapper;
 bool gIsNatSupported = false;
 event_handle_t g_events_handle;
 
@@ -124,6 +125,17 @@ OrchDaemon::~OrchDaemon()
         if (gRingBuffer) {
             disableRingBuffer();
         }
+    }
+
+    /*
+     * Detach observers while all orchs are still alive.
+     * m_orchList reverse deletion can destroy a Subject before its
+     * Observers (e.g. FdbOrch before MuxOrch/NeighOrch). Calling
+     * detachObservers() here avoids the ordering dependency entirely.
+     */
+    for (auto* orch : m_orchList)
+    {
+        orch->detachObservers();
     }
 
     /*
@@ -189,6 +201,7 @@ void OrchDaemon::disableRingBuffer() {
 bool OrchDaemon::init()
 {
     SWSS_LOG_ENTER();
+    gLabelMapper = new NameLabelMapper();
 
     string platform = getenv("platform") ? getenv("platform") : "";
 
@@ -328,6 +341,7 @@ bool OrchDaemon::init()
 
     gNeighOrch = new NeighOrch(m_applDb, APP_NEIGH_TABLE_NAME, gIntfsOrch, gFdbOrch, gPortsOrch, m_chassisAppDb);
     gDirectory.set(gNeighOrch);
+    gNeighOrch->attach(gBfdOrch);
 
     const int fgnhgorch_pri = 15;
 
@@ -363,11 +377,22 @@ bool OrchDaemon::init()
 
     // Enable the fpmsyncd service to send Route events to orchagent via the ZMQ channel.
     auto enable_route_zmq = get_route_perf_zmq_enabled();
-    auto route_zmq_server = enable_route_zmq ? m_zmqServer : nullptr;
+    auto route_zmq_server = enable_route_zmq ? dynamic_cast<ZmqRouteServer *>(m_zmqServer) : nullptr;
 
     gRouteOrch = new RouteOrch(m_applDb, route_tables, gSwitchOrch, gNeighOrch, gIntfsOrch, vrf_orch, gFgNhgOrch, gSrv6Orch, route_zmq_server);
     gNhgOrch = new NhgOrch(m_applDb, APP_NEXTHOP_GROUP_TABLE_NAME);
     gCbfNhgOrch = new CbfNhgOrch(m_applDb, APP_CLASS_BASED_NEXT_HOP_GROUP_TABLE_NAME);
+
+    /*
+     * Force the protection-NHG capability probe during init. The accessors
+     * self-probe on first call and the probe publishes the NHG_PROTECTION_*
+     * fields to STATE_DB|SWITCH_CAPABILITY; without this they would not appear
+     * until the first protected route arrived. There is no global enable -- the
+     * real gate is the per-call-site isProtectionSupported() check.
+     */
+    SWSS_LOG_NOTICE("Protection NHG capability: protection=%d, hw_switchover=%d",
+                    gNhgOrch->isProtectionSupported() ? 1 : 0,
+                    gNhgOrch->isHwSwitchoverSupported() ? 1 : 0);
 
     gCoppOrch = new CoppOrch(m_applDb, APP_COPP_TABLE_NAME);
 
@@ -435,6 +460,7 @@ bool OrchDaemon::init()
     TableConnector stateDbMirrorSession(m_stateDb, STATE_MIRROR_SESSION_TABLE_NAME);
     TableConnector confDbMirrorSession(m_configDb, CFG_MIRROR_SESSION_TABLE_NAME);
     gMirrorOrch = new MirrorOrch(stateDbMirrorSession, confDbMirrorSession, gPortsOrch, gRouteOrch, gNeighOrch, gFdbOrch, gPolicerOrch, gSwitchOrch);
+    gDirectory.set(gMirrorOrch);
 
     TableConnector confDbAclTable(m_configDb, CFG_ACL_TABLE_TABLE_NAME);
     TableConnector confDbAclTableType(m_configDb, CFG_ACL_TABLE_TYPE_TABLE_NAME);
@@ -532,7 +558,7 @@ bool OrchDaemon::init()
      */
     m_orchList = { gSwitchOrch, gCrmOrch, gPortsOrch, gEvpnMhOrch, gBufferOrch, gFlowCounterRouteOrch, gIntfsOrch, gNeighOrch, gNhgMapOrch, gNhgOrch, gCbfNhgOrch, gFgNhgOrch, gRouteOrch, gCoppOrch, gQosOrch, wm_orch, gPolicerOrch, gTunneldecapOrch, sflow_orch, gDebugCounterOrch, gMacsecOrch, bgp_global_state_orch, gBfdOrch, gIcmpOrch, gSrv6Orch, gMuxOrch, mux_cb_orch, gMonitorOrch, gBfdMonitorOrch, gStpOrch, gL2NhgOrch, gNotifConsumerStatsOrch};
     bool initialize_dtel = false;
-    if (platform == BFN_PLATFORM_SUBSTRING || platform == VS_PLATFORM_SUBSTRING)
+    if (platform == VS_PLATFORM_SUBSTRING)
     {
         sai_attr_capability_t capability;
         capability.create_implemented = true;
@@ -714,7 +740,6 @@ bool OrchDaemon::init()
     else if ((platform == MRVL_TL_PLATFORM_SUBSTRING)
 	     || (platform == MRVL_PRST_PLATFORM_SUBSTRING)
              || (platform == CLX_PLATFORM_SUBSTRING)
-             || (platform == BFN_PLATFORM_SUBSTRING)
              || (platform == NPS_PLATFORM_SUBSTRING))
     {
 
@@ -759,16 +784,6 @@ bool OrchDaemon::init()
                         queueAttrIds,
                         PFC_WD_POLL_MSECS));
         }
-        else if (platform == BFN_PLATFORM_SUBSTRING)
-        {
-            m_orchList.push_back(new PfcWdSwOrch<PfcWdAclHandler, PfcWdLossyHandler>(
-                        m_configDb,
-                        pfc_wd_tables,
-                        portStatIds,
-                        queueStatIds,
-                        queueAttrIds,
-                        PFC_WD_POLL_MSECS));
-        }
     }
     else if (platform == BRCM_PLATFORM_SUBSTRING)
     {
@@ -804,6 +819,7 @@ bool OrchDaemon::init()
         };
 
         bool pfcDlrInit = gSwitchOrch->checkPfcDlrInitEnable();
+        bool pfcDldrEnable = gSwitchOrch->checkPfcDldrEnable();
 
         // Override pfcDlrInit if needed, and this change is only for PFC tests.
         if(getenv("PFC_DLR_INIT_ENABLE"))
@@ -817,12 +833,33 @@ bool OrchDaemon::init()
             else if(envPfcDlrInit == "0")
             {
                 pfcDlrInit = false;
+                // Asking for a software handler also rules out the hardware
+                // watchdog, which would otherwise take precedence below. The
+                // virtual switch advertises every queue attribute, DLDR
+                // included, so without this the software handlers are
+                // unreachable there and the tests that set this variable cannot
+                // exercise them.
+                pfcDldrEnable = false;
                 SWSS_LOG_NOTICE("Override PfcDlrInitEnable to false");
             }
         }
 
-        if(pfcDlrInit)
+        // Both DLDR and DLR_INIT select hardware; DLR_INIT alone selects hybrid.
+        const PfcWdRecoveryMode pfcWdMode = selectPfcWdRecoveryMode(pfcDldrEnable, pfcDlrInit);
+
+        if (pfcWdMode == PfcWdRecoveryMode::Hardware)
         {
+            SWSS_LOG_NOTICE("Starting hardware-based pfc watchdog");
+            // The hardware watchdog reads a queue from SAI while that queue is
+            // in storm, so it registers no counters for polling.
+            m_orchList.push_back(new PfcWdHwOrch(
+                        m_configDb,
+                        pfc_wd_tables,
+                        portStatIds));
+        }
+        else if (pfcWdMode == PfcWdRecoveryMode::HybridDlr)
+        {
+            SWSS_LOG_NOTICE("Starting dlr init handler for pfc watchdog");
             m_orchList.push_back(new PfcWdSwOrch<PfcWdDlrHandler, PfcWdDlrHandler>(
                         m_configDb,
                         pfc_wd_tables,
@@ -833,6 +870,7 @@ bool OrchDaemon::init()
         }
         else
         {
+            SWSS_LOG_NOTICE("Starting acl handler for pfc watchdog");
             m_orchList.push_back(new PfcWdSwOrch<PfcWdAclHandler, PfcWdLossyHandler>(
                         m_configDb,
                         pfc_wd_tables,
@@ -841,7 +879,7 @@ bool OrchDaemon::init()
                         queueAttrIds,
                         PFC_WD_POLL_MSECS));
         }
-    } else if (platform == CISCO_8000_PLATFORM_SUBSTRING)
+    } else if (isCiscoPlatform(platform))
     {
         static const vector<sai_port_stat_t> portStatIds =
         {
@@ -873,20 +911,22 @@ bool OrchDaemon::init()
             SAI_QUEUE_ATTR_PAUSE_STATUS,
         };
 
-        m_orchList.push_back(new PfcWdSwOrch<PfcWdSaiDlrInitHandler, PfcWdActionHandler>(
+        // LCOV_EXCL_START: cisco-8000 platform branch is not exercised by the VS test environment
+        m_orchList.push_back(new PfcWdSwOrch<PfcWdDlrHandler, PfcWdActionHandler>(
                     m_configDb,
                     pfc_wd_tables,
                     portStatIds,
                     queueStatIds,
                     queueAttrIds,
                     PFC_WD_POLL_MSECS));
+        // LCOV_EXCL_STOP
     }
 
     m_orchList.push_back(&CounterCheckOrch::getInstance(m_configDb));
 
     vector<string> p4rt_tables = {APP_P4RT_TABLE_NAME};
     m_p4OrchZmqServer = new swss::ZmqServer(m_p4OrchZmqServerEp, "", false, true);
-    gP4Orch = new P4Orch(m_applDb, p4rt_tables, m_p4OrchZmqServer, vrf_orch, gCoppOrch);
+    gP4Orch = new P4Orch(m_applDb, p4rt_tables, m_p4OrchZmqServer, vrf_orch);
     m_orchList.push_back(gP4Orch);
 
     TableConnector confDbTwampTable(m_configDb, CFG_TWAMP_SESSION_TABLE_NAME);
@@ -970,6 +1010,90 @@ void OrchDaemon::logRotate() {
 }
 
 
+void OrchDaemon::initTaskStatsChannel()
+{
+    SWSS_LOG_ENTER();
+
+    m_taskStatsDb = std::make_unique<swss::DBConnector>("APPL_DB", 0, false, "", true);
+    m_taskStatsQuery = std::make_unique<swss::NotificationConsumer>(
+            m_taskStatsDb.get(), "ORCH_TASK_STATS_QUERY");
+    m_taskStatsReply = std::make_unique<swss::NotificationProducer>(
+            m_taskStatsDb.get(), "ORCH_TASK_STATS_REPLY");
+
+    m_select->addSelectable(m_taskStatsQuery.get());
+}
+
+void OrchDaemon::handleTaskStatsQuery()
+{
+    SWSS_LOG_ENTER();
+
+    std::string op;
+    std::string data;
+    std::vector<swss::FieldValueTuple> req_values;
+    m_taskStatsQuery->pop(op, data, req_values);
+
+    std::vector<swss::FieldValueTuple> reply_values;
+
+    if (op == "show")
+    {
+        reply_values.reserve(m_taskStats.size());
+        // Helper: round a P^2 double estimate to a non-negative uint64.
+        auto round_p2 = [](double v) -> uint64_t
+        {
+            return static_cast<uint64_t>(v < 0.0 ? 0.0 : v + 0.5);
+        };
+
+        for (auto &kv : m_taskStats)
+        {
+            auto &s = kv.second;
+            // Pipe-separated, 14 fields:
+            //   count | total_run_ns
+            //   | median_run_ns | q1_run_ns | q3_run_ns | max_run_ns
+            //   | high_outliers | low_outliers
+            //   | sched_count | total_sched_ns
+            //   | median_sched_ns | q1_sched_ns | q3_sched_ns | max_sched_ns
+            // Empty slots emit zeros so the CLI can format them as "-".
+            uint64_t med_run = (s.count == 0) ? 0 : round_p2(s.median.value());
+            uint64_t q1_run  = (s.count == 0) ? 0 : round_p2(s.q1.value());
+            uint64_t q3_run  = (s.count == 0) ? 0 : round_p2(s.q3.value());
+
+            uint64_t med_sched = (s.sched_count == 0) ? 0 : round_p2(s.sched_median.value());
+            uint64_t q1_sched  = (s.sched_count == 0) ? 0 : round_p2(s.sched_q1.value());
+            uint64_t q3_sched  = (s.sched_count == 0) ? 0 : round_p2(s.sched_q3.value());
+
+            std::string v = std::to_string(s.count) + "|"
+                          + std::to_string(s.total_ns) + "|"
+                          + std::to_string(med_run) + "|"
+                          + std::to_string(q1_run) + "|"
+                          + std::to_string(q3_run) + "|"
+                          + std::to_string(s.max_ns) + "|"
+                          + std::to_string(s.high_outliers) + "|"
+                          + std::to_string(s.low_outliers) + "|"
+                          + std::to_string(s.sched_count) + "|"
+                          + std::to_string(s.total_sched_ns) + "|"
+                          + std::to_string(med_sched) + "|"
+                          + std::to_string(q1_sched) + "|"
+                          + std::to_string(q3_sched) + "|"
+                          + std::to_string(s.sched_max_ns);
+            reply_values.emplace_back(kv.first, v);
+        }
+        m_taskStatsReply->send("ok", "", reply_values);
+    }
+    else if (op == "clear")
+    {
+        for (auto &kv : m_taskStats)
+        {
+            kv.second.reset();
+        }
+        m_taskStatsReply->send("ok", "", reply_values);
+    }
+    else
+    {
+        SWSS_LOG_WARN("ORCH_TASK_STATS_QUERY: unknown op '%s'", op.c_str());
+        m_taskStatsReply->send("error", "unknown op", reply_values);
+    }
+}
+
 void OrchDaemon::start(long heartBeatInterval)
 {
     SWSS_LOG_ENTER();
@@ -982,6 +1106,8 @@ void OrchDaemon::start(long heartBeatInterval)
     {
         m_select->addSelectables(o->getSelectables());
     }
+
+    initTaskStatsChannel();
 
     auto tstart = std::chrono::high_resolution_clock::now();
 
@@ -1013,6 +1139,7 @@ void OrchDaemon::start(long heartBeatInterval)
         {
             tstart = std::chrono::high_resolution_clock::now();
 
+            { TaskTimer t(m_taskStats["flush"]); flush(); }
             /*
              * Log an error message periodically if a previous SAI API call failed with
              * an unrecoverable error.
@@ -1044,7 +1171,7 @@ void OrchDaemon::start(long heartBeatInterval)
              * accumulated. Still it is possible that small amount of
              * requests live in it. When the daemon has nothing to do, it
              * is a good chance to flush the pipeline  */
-            flush();
+            { TaskTimer t(m_taskStats["flush"]); flush(); }
 
             if (gRingBuffer)
             {
@@ -1067,11 +1194,17 @@ void OrchDaemon::start(long heartBeatInterval)
         {
             SWSS_LOG_NOTICE("Performing %s log rotate", Recorder::Instance().sairedis.getName().c_str());
             Recorder::Instance().sairedis.setRotate(false);
-            logRotate();
+            { TaskTimer t(m_taskStats["logRotate"]); logRotate(); }
+        }
+
+        if (s == m_taskStatsQuery.get())
+        {
+            handleTaskStatsQuery();
+            continue;
         }
 
         auto *c = (Executor *)s;
-        c->execute();
+        { TaskTimer t(m_taskStats[c->getName()]); c->execute(); }
 
         /* After each iteration, periodically check all m_toSync map to
          * execute all the remaining tasks that need to be retried. */
@@ -1119,7 +1252,7 @@ void OrchDaemon::start(long heartBeatInterval)
                     }
 
                     // Flush sairedis's redis pipeline
-                    flush();
+                    { TaskTimer t(m_taskStats["flush"]); flush(); }
 
                     SWSS_LOG_WARN("Orchagent is frozen for warm restart!");
                     freezeAndHeartBeat(UINT_MAX, heartBeatInterval);
@@ -1172,6 +1305,9 @@ bool OrchDaemon::warmRestoreAndSyncUp()
 
     WarmStart::setWarmStartState("orchagent", WarmStart::INITIALIZED);
 
+    // Configure response publisher before warm-boot starts.
+    configureResponsePublisherForWarmBoot(/*warm_boot_start=*/true);
+
     for (Orch *o : m_orchList)
     {
         o->bake();
@@ -1215,6 +1351,9 @@ bool OrchDaemon::warmRestoreAndSyncUp()
     // after the rest of the data has been processed.
     gMirrorOrch->doTask();
     gAclOrch->doTask();
+
+    // Configure response publisher after warm-boot completes.
+    configureResponsePublisherForWarmBoot(/*warm_boot_start=*/false);
 
     /*
      * At this point, all the pre-existing data should have been processed properly, and
@@ -1322,6 +1461,25 @@ void OrchDaemon::addOrchList(Orch *o)
 {
     m_orchList.push_back(o);
 }
+
+void OrchDaemon::configureResponsePublisherForWarmBoot(bool warm_boot_start)
+{
+     for (Orch *o : m_orchList)
+     {
+        /* During warmboot, we will enable setWarmbootStateOnFailure, so that
+         * failure during warmboot will update the warmboot state to FAILED
+         * indicating that the reconciliation process failed. */
+        o->setWarmbootStateOnFailure("orchagent", warm_boot_start);
+
+        /* During warmboot, we will disable setEnableNotify, so that no
+         * response notification will be generated when processing warmboot
+         * entries. The response notification is not needed during warmboot as
+         * there is no application client receiving the response during
+         * warmboot. */
+        o->setEnableNotify(!warm_boot_start);
+     }
+}
+
 
 void OrchDaemon::heartBeat(std::chrono::time_point<std::chrono::high_resolution_clock> tcurrent, long interval)
 {
